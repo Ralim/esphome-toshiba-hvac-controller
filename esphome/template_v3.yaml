@@ -9,7 +9,7 @@
 #   in this repository under esphome/).
 
 substitutions:
-  deviceid: "ac_unit"
+  deviceid: "acunit"
   devicename: "AC Unit"
   # Entity ID of a temperature sensor in Home Assistant to use as room temperature
   temperature_sensor_entity_id: sensor.room_temperature
@@ -51,7 +51,8 @@ wifi:
 captive_portal:
 
 logger:
-  level: ERROR
+  # ESPHome 2026.11 requires the global level to allow the default WARN boot logs.
+  level: WARN
 
 uart:
   - id: ac_serial
