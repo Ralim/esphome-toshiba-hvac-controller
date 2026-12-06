@@ -19,6 +19,8 @@
 #include "esphome/core/log.h"
 #include "esphome/core/version.h"  // ESPHOME_VERSION_CODE / VERSION_CODE (pulls in macros.h)
 
+#include "register_sync.h"
+
 static const char* const TAG = "toshiba-controller";
 
 #define MIN_TEMP_SETPOINT_HEATING 5
@@ -76,23 +78,6 @@ enum ToshibaSwingMode {
     SWING_MODE_FIXED_4 = 0x53,
     SWING_MODE_FIXED_5 = 0x54,
     SWING_MODE_NONE = 0x00,
-};
-
-enum ToshibaCommand {
-    POWER_STATE = 0x80,
-    POWER_SELECT = 0x87,
-    FAN_MODE = 0xA0,
-    SWING_MODE = 0xA3,
-    MODE = 0xB0,
-    TARGET_TEMPERATURE = 0xB3,
-    ROOM_TEMPERATURE = 0xBB,
-    OUTDOOR_TEMPERATURE = 0xBE,
-    IONIZER = 0xC7,
-    WIFILED1 = 0xDE,  // variant 1: on=0x05, off=0x00
-    WIFILED2 = 0xDF,  // variant 2: on=0x00, off=0x80
-    SPECIAL_MODE = 0xF7,
-    IDU_STATUS = 0xE4,
-    ODU_STATUS = 0xE5,
 };
 
 enum ToshibaSpecialModes {
@@ -158,6 +143,7 @@ static const std::vector<std::vector<uint8_t>> IDU_POST_HANDSHAKE = {
 
 class ToshibaController final : public climate::Climate, public Component {
     static constexpr size_t MAX_FRAME_BYTES = 30;
+    static constexpr uint32_t UART_IDLE_TIME_MS = 50;
 
     climate::ClimateTraits supported_traits_;
 
@@ -180,7 +166,12 @@ class ToshibaController final : public climate::Climate, public Component {
     uint32_t recv_buf_len_ = 0;
     uint32_t last_recv_millis_ = 0;
 
-    std::vector<std::vector<uint8_t>> send_msg_queue_;
+    struct QueuedFrame {
+        std::vector<uint8_t> bytes;
+        std::optional<ToshibaCommand> write_command;
+    };
+    std::deque<QueuedFrame> send_msg_queue_;
+    ToshibaRegisterSync register_sync_;
     uint32_t last_sent_millis_ = 0;
 
     ConfigSettings config_settings_;
@@ -231,25 +222,35 @@ class ToshibaController final : public climate::Climate, public Component {
 #endif
     }
 
-    void process_uart_tx() {
-        if (millis() - last_sent_millis_ < 50) {
-            return;
-        }
-
-        if (recv_buf_len_ > 0 || millis() - last_recv_millis_ < 50) {
-            return;
-        }
-
-        if (send_msg_queue_.size() == 0) {
-            return;
-        }
-
-        ESP_LOGD(TAG, "sending: %s",
-                 format_frame_for_log(send_msg_queue_.front().data(), send_msg_queue_.front().size()).data());
-        last_sent_millis_ = millis();
-        serial_->write_array(send_msg_queue_.front());
-        send_msg_queue_.erase(send_msg_queue_.begin());
+    void send_frame(const std::vector<uint8_t>& frame, uint32_t now_ms) {
+        ESP_LOGD(TAG, "sending: %s", format_frame_for_log(frame.data(), frame.size()).data());
+        last_sent_millis_ = now_ms;
+        serial_->write_array(frame);
         ESP_LOGD(TAG, "finished sending");
+    }
+
+    void process_uart_tx() {
+        const uint32_t now_ms = millis();
+        if (now_ms - last_sent_millis_ < UART_IDLE_TIME_MS || recv_buf_len_ > 0 ||
+            now_ms - last_recv_millis_ < UART_IDLE_TIME_MS) {
+            return;
+        }
+
+        // Handshake and writes keep their FIFO order, ahead of background polls.
+        if (!send_msg_queue_.empty()) {
+            const auto& frame = send_msg_queue_.front();
+            send_frame(frame.bytes, now_ms);
+            if (frame.write_command) {
+                register_sync_.mark_write_sent(*frame.write_command, millis());
+            }
+            send_msg_queue_.pop_front();
+        } else if (auto command = register_sync_.take_next_read(now_ms)) {
+            ESP_LOGI(TAG, "requesting read register %02X", static_cast<unsigned>(*command));
+            std::vector<uint8_t> frame = {0x02, 0x00, 0x03, 0x10, 0x00, 0x00, 0x06, 0x01,
+                                          0x30, 0x01, 0x00, 0x01, static_cast<uint8_t>(*command)};
+            frame.push_back(calc_checksum(frame.data(), frame.size()));
+            send_frame(frame, now_ms);
+        }
     }
 
     void handle_register_mode(ToshibaMode value) {
@@ -302,16 +303,8 @@ class ToshibaController final : public climate::Climate, public Component {
         this->publish_state();
     }
 
-    void handle_register_target_temperature(uint8_t value, bool is_external_change) {
-        ESP_LOGI(TAG, "[REGISTER] received target temperature: %d (external change: %s)", value,
-                 is_external_change ? "true" : "false");
-
-        // this is unreliable across units, so we discard the 15 byte "external change" temperature messages.
-        // instead we frequently poll the IDU target temperature and synchronize it with our internal state
-        if (is_external_change) {
-            ESP_LOGI(TAG, "ignoring unreliable external change message");
-            return;
-        }
+    void handle_register_target_temperature(uint8_t value) {
+        ESP_LOGI(TAG, "[REGISTER] received target temperature: %d", value);
 
         if (this->internal_special_mode_ == ToshibaSpecialModes::SPECIAL_MODE_EIGHT_DEGREES &&
             value - 16 < MIN_TEMP_SETPOINT_HEATING) {
@@ -327,15 +320,6 @@ class ToshibaController final : public climate::Climate, public Component {
                      MAX_TEMP_SETPOINT);
             return;
         }
-
-        const uint32_t elapsed_ms = millis() - this->last_partial_register_request_millis_;
-        if (elapsed_ms >= 2500) {
-            ESP_LOGE(TAG, "received target temperature %d after %" PRIu32 " ms - possibly out of sync, skipping update",
-                     value, elapsed_ms);
-            return;
-        }
-
-        const uint8_t old_internal_target_temperature = this->internal_target_temperature_;
 
         if (this->internal_special_mode_ == ToshibaSpecialModes::SPECIAL_MODE_EIGHT_DEGREES) {
             this->internal_target_temperature_ = value - 16;
@@ -359,8 +343,8 @@ class ToshibaController final : public climate::Climate, public Component {
             case ToshibaState::STATE_ON:
                 ESP_LOGI(TAG, "[REGISTER] received power state: %s", "ON");
                 if (this->internal_power_state_ == ToshibaState::STATE_OFF) {
-                    request_read_register_(ToshibaCommand::MODE);
-                    request_read_register_(ToshibaCommand::TARGET_TEMPERATURE);
+                    register_sync_.queue_read(ToshibaCommand::MODE);
+                    register_sync_.queue_read(ToshibaCommand::TARGET_TEMPERATURE);
                 }
                 break;
             case ToshibaState::STATE_OFF:
@@ -629,8 +613,13 @@ class ToshibaController final : public climate::Climate, public Component {
 
         // parse single register message
         if (recv_buf_len_ == 15 || recv_buf_len_ == 17) {
-            uint8_t command = recv_buf_[recv_buf_len_ - 3];
-            uint8_t value = recv_buf_[recv_buf_len_ - 2];
+            const auto command = static_cast<ToshibaCommand>(recv_buf_[recv_buf_len_ - 3]);
+            const uint8_t value = recv_buf_[recv_buf_len_ - 2];
+            if (!register_sync_.accept_report(command, recv_buf_len_ == 17, millis())) {
+                ESP_LOGD(TAG, "ignoring unconfirmed register report %02X (value %02X)", static_cast<unsigned>(command),
+                         static_cast<unsigned>(value));
+                return;
+            }
             ESP_LOGI(TAG, "received register message: %02X with value %d", static_cast<unsigned>(command), value);
             switch (command) {
                 case ToshibaCommand::MODE:
@@ -643,7 +632,7 @@ class ToshibaController final : public climate::Climate, public Component {
                     break;
                 case ToshibaCommand::TARGET_TEMPERATURE:
                     ESP_LOGD(TAG, "received target temperature: %02X", static_cast<unsigned>(value));
-                    handle_register_target_temperature(value, recv_buf_len_ == 15 ? true : false);
+                    handle_register_target_temperature(value);
                     break;
                 case ToshibaCommand::FAN_MODE:
                     ESP_LOGD(TAG, "received fan mode: %02X", static_cast<unsigned>(value));
@@ -781,18 +770,11 @@ class ToshibaController final : public climate::Climate, public Component {
                                     value};
 
         msg.push_back(calc_checksum(&msg[0], msg.size()));
-        this->send_msg_queue_.push_back(msg);
+        this->send_msg_queue_.push_back({std::move(msg), command});
+        register_sync_.queue_write(command);
 
         ESP_LOGI(TAG, "requesting write register %02X with value %02X", static_cast<unsigned>(command),
                  static_cast<unsigned>(value));
-    }
-
-    void request_read_register_(ToshibaCommand command) {
-        std::vector<uint8_t> msg = {0x2, 0x0, 0x3, 0x10, 0x0, 0x0, 0x6, 0x1, 0x30, 0x1, 0x0, 0x1, uint8_t(command)};
-        msg.push_back(calc_checksum(&msg[0], msg.size()));
-        this->send_msg_queue_.push_back(msg);
-
-        ESP_LOGI(TAG, "requesting read register %02X", static_cast<unsigned>(command));
     }
 
     void configure_capabilities() {
@@ -966,13 +948,13 @@ public:
         set_timeout("send_handshake", 10000, [this]() {
             ESP_LOGD(TAG, "sending handshake");
             for (const auto& msg : IDU_HANDSHAKE) {
-                this->send_msg_queue_.push_back(msg);
+                this->send_msg_queue_.push_back({msg, std::nullopt});
             }
             set_timeout("send_post_handshake", 3000, [this]() {
                 ESP_LOGD(TAG, "sending post handshake");
 
                 for (const auto& msg : IDU_POST_HANDSHAKE) {
-                    this->send_msg_queue_.push_back(msg);
+                    this->send_msg_queue_.push_back({msg, std::nullopt});
                 }
 
                 set_timeout("request_initial_data", 3000, [this]() {
@@ -1512,22 +1494,22 @@ public:
 
 private:
     void request_registers_(bool full) {
-        this->request_read_register_(ToshibaCommand::ROOM_TEMPERATURE);
-        this->request_read_register_(ToshibaCommand::OUTDOOR_TEMPERATURE);
+        register_sync_.queue_read(ToshibaCommand::ROOM_TEMPERATURE);
+        register_sync_.queue_read(ToshibaCommand::OUTDOOR_TEMPERATURE);
 
         // these registers can be changed externally (IR remote) and could conflict with our internal state
-        this->request_read_register_(ToshibaCommand::SPECIAL_MODE);
-        this->request_read_register_(ToshibaCommand::TARGET_TEMPERATURE);
+        register_sync_.queue_read(ToshibaCommand::SPECIAL_MODE);
+        register_sync_.queue_read(ToshibaCommand::TARGET_TEMPERATURE);
 
         if (full) {
-            this->request_read_register_(ToshibaCommand::POWER_STATE);
-            this->request_read_register_(ToshibaCommand::MODE);
-            this->request_read_register_(ToshibaCommand::FAN_MODE);
-            this->request_read_register_(ToshibaCommand::SWING_MODE);
-            this->request_read_register_(ToshibaCommand::IONIZER);
-            this->request_read_register_(ToshibaCommand::POWER_SELECT);
-            this->request_read_register_(ToshibaCommand::ODU_STATUS);
-            this->request_read_register_(ToshibaCommand::IDU_STATUS);
+            register_sync_.queue_read(ToshibaCommand::POWER_STATE);
+            register_sync_.queue_read(ToshibaCommand::MODE);
+            register_sync_.queue_read(ToshibaCommand::FAN_MODE);
+            register_sync_.queue_read(ToshibaCommand::SWING_MODE);
+            register_sync_.queue_read(ToshibaCommand::IONIZER);
+            register_sync_.queue_read(ToshibaCommand::POWER_SELECT);
+            register_sync_.queue_read(ToshibaCommand::ODU_STATUS);
+            register_sync_.queue_read(ToshibaCommand::IDU_STATUS);
         }
     }
 
@@ -1544,9 +1526,8 @@ private:
             return;
         }
 
-        if (millis() - this->last_partial_register_request_millis_ <
-            2500) {  // after requesting the current IDU target_temp and special_mode, wait for 4000 ms before writing
-                     // to the registers
+        // Leave time for the poll of target temperature and special mode before adjusting either.
+        if (millis() - this->last_partial_register_request_millis_ < ToshibaRegisterSync::SETTLE_TIME_MS) {
             return;
         }
 
@@ -1720,8 +1701,7 @@ private:
                                      // disabled
 
         if (is_initialized_ && millis() > 30000 &&
-            millis() - last_external_temperature_sensor_control_millis_ >
-                2500) {  // wait for 2.5s after we potentially wrote to the target temperature / special mode registers
+            millis() - last_external_temperature_sensor_control_millis_ > ToshibaRegisterSync::SETTLE_TIME_MS) {
             if (millis() - last_partial_register_request_millis_ > 5000) {
                 ESP_LOGD(TAG, "requesting partial registers");
                 last_partial_register_request_millis_ = millis();
