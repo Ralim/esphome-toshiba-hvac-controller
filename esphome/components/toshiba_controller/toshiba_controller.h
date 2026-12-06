@@ -303,6 +303,34 @@ class ToshibaController final : public climate::Climate, public Component {
         this->publish_state();
     }
 
+    void set_internal_power_state_(ToshibaState state) {
+        if (internal_power_state_ == state) {
+            return;
+        }
+        internal_power_state_ = state;
+
+        if (state == ToshibaState::STATE_OFF) {
+            // ESPHome represents a missing numeric sensor reading with NaN.
+            for (auto* sensor :
+                 {sensor_fcu_air_temp_, sensor_fcu_setpoint_temp_, sensor_fcu_tc_temp_, sensor_fcu_tcj_temp_,
+                  sensor_fcu_fan_rpm_, sensor_outdoor_temperature_, sensor_cdu_td_temp_, sensor_cdu_ts_temp_,
+                  sensor_cdu_te_temp_, sensor_cdu_load_, sensor_cdu_iac_}) {
+                if (sensor) {
+                    sensor->publish_state(NAN);
+                }
+            }
+        } else {
+            // Do not wait for the next full poll to recover the cleared readings.
+            request_registers_(true);
+        }
+    }
+
+    void publish_ac_sensor_(sensor::Sensor* sensor, float value) {
+        if (internal_power_state_ == ToshibaState::STATE_ON && sensor) {
+            sensor->publish_state(value);
+        }
+    }
+
     void handle_register_target_temperature(uint8_t value) {
         ESP_LOGI(TAG, "[REGISTER] received target temperature: %d", value);
 
@@ -326,8 +354,7 @@ class ToshibaController final : public climate::Climate, public Component {
         } else {
             this->internal_target_temperature_ = value;
         }
-        if (sensor_fcu_setpoint_temp_)
-            sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+        publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
 
         if (switch_internal_thermistor_ && switch_internal_thermistor_->state) {
             // only sync target_temperature from AC when using internal thermistor
@@ -344,19 +371,19 @@ class ToshibaController final : public climate::Climate, public Component {
                 ESP_LOGI(TAG, "[REGISTER] received power state: %s", "ON");
                 if (this->internal_power_state_ == ToshibaState::STATE_OFF) {
                     register_sync_.queue_read(ToshibaCommand::MODE);
-                    register_sync_.queue_read(ToshibaCommand::TARGET_TEMPERATURE);
                 }
+                set_internal_power_state_(value);
                 break;
             case ToshibaState::STATE_OFF:
                 ESP_LOGI(TAG, "[REGISTER] received power state: %s", "OFF");
                 this->mode = climate::CLIMATE_MODE_OFF;
+                set_internal_power_state_(value);
                 this->publish_state();
                 break;
             default:
                 ESP_LOGE(TAG, "[REGISTER] received unknown power state: %02X", static_cast<unsigned>(value));
                 break;
         }
-        this->internal_power_state_ = value;
     }
 
     void handle_register_fan_mode(ToshibaFanMode value) {
@@ -562,8 +589,7 @@ class ToshibaController final : public climate::Climate, public Component {
     void handle_register_room_temperature(uint8_t value) {
         ESP_LOGI(TAG, "[REGISTER] received room temperature: %d", value);
         this->internal_idu_room_temperature_ = value;
-        if (sensor_fcu_air_temp_)
-            sensor_fcu_air_temp_->publish_state(value);
+        publish_ac_sensor_(sensor_fcu_air_temp_, value);
 
         if (switch_internal_thermistor_ && switch_internal_thermistor_->state) {
             this->current_temperature = (float)value;
@@ -577,8 +603,7 @@ class ToshibaController final : public climate::Climate, public Component {
             return;
         }
         ESP_LOGI(TAG, "[REGISTER] received outdoor temperature: %d", value);
-        if (sensor_outdoor_temperature_)
-            sensor_outdoor_temperature_->publish_state(value);
+        publish_ac_sensor_(sensor_outdoor_temperature_, value);
     }
 
     void handle_message() {
@@ -666,69 +691,43 @@ class ToshibaController final : public climate::Climate, public Component {
                     ESP_LOGE(TAG, "received unhandled register message: %02X", static_cast<unsigned>(command));
                     break;
             }
-        } else if (recv_buf_len_ == 22) {
-            if (recv_buf_[12] == ToshibaCommand::ODU_STATUS) {
+        } else if (recv_buf_len_ == 22 || recv_buf_len_ == 24) {
+            if (internal_power_state_ != ToshibaState::STATE_ON) {
+                return;
+            }
+            const bool is_read_reply = recv_buf_len_ == 24;
+            const size_t register_offset = is_read_reply ? 14 : 12;
+            if (recv_buf_[register_offset] == ToshibaCommand::ODU_STATUS) {
                 if (sensor_cdu_td_temp_)
-                    sensor_cdu_td_temp_->publish_state(static_cast<int8_t>(recv_buf_[13]));
+                    sensor_cdu_td_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 1]));
                 if (sensor_cdu_ts_temp_)
-                    sensor_cdu_ts_temp_->publish_state(static_cast<int8_t>(recv_buf_[14]));
+                    sensor_cdu_ts_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 2]));
                 if (sensor_cdu_te_temp_)
-                    sensor_cdu_te_temp_->publish_state(static_cast<int8_t>(recv_buf_[15]));
+                    sensor_cdu_te_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 3]));
                 if (sensor_cdu_load_)
-                    sensor_cdu_load_->publish_state(static_cast<float_t>(recv_buf_[16]) / 1.7f);
+                    sensor_cdu_load_->publish_state(static_cast<float_t>(recv_buf_[register_offset + 4]) / 1.7f);
                 if (sensor_cdu_iac_)
-                    sensor_cdu_iac_->publish_state(static_cast<uint8_t>(recv_buf_[19]));
+                    sensor_cdu_iac_->publish_state(static_cast<uint8_t>(recv_buf_[register_offset + 7]));
                 ESP_LOGI(
                     TAG,
-                    "[REGISTERS_ODU] STATUS: cduTdTemp = %d, cduTsTemp = %d, cduTeTemp = %d, cduLoad = %d, cduIac = %d",
-                    sensor_cdu_td_temp_ ? static_cast<int>(sensor_cdu_td_temp_->state) : -999,
-                    sensor_cdu_ts_temp_ ? static_cast<int>(sensor_cdu_ts_temp_->state) : -999,
-                    sensor_cdu_te_temp_ ? static_cast<int>(sensor_cdu_te_temp_->state) : -999,
-                    sensor_cdu_load_ ? static_cast<int>(sensor_cdu_load_->state) : -999,
-                    sensor_cdu_iac_ ? static_cast<int>(sensor_cdu_iac_->state) : -999);
-            } else if (recv_buf_[12] == ToshibaCommand::IDU_STATUS) {
+                    "%s STATUS: cduTdTemp = %.0f, cduTsTemp = %.0f, cduTeTemp = %.0f, cduLoad = %.1f, cduIac = %.0f",
+                    is_read_reply ? "[REGISTERS_ODU_REQ]" : "[REGISTERS_ODU]",
+                    sensor_cdu_td_temp_ ? sensor_cdu_td_temp_->state : -999,
+                    sensor_cdu_ts_temp_ ? sensor_cdu_ts_temp_->state : -999,
+                    sensor_cdu_te_temp_ ? sensor_cdu_te_temp_->state : -999,
+                    sensor_cdu_load_ ? sensor_cdu_load_->state : -999, sensor_cdu_iac_ ? sensor_cdu_iac_->state : -999);
+            } else if (recv_buf_[register_offset] == ToshibaCommand::IDU_STATUS) {
                 if (sensor_fcu_tc_temp_)
-                    sensor_fcu_tc_temp_->publish_state(static_cast<int8_t>(recv_buf_[13]));
+                    sensor_fcu_tc_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 1]));
                 if (sensor_fcu_tcj_temp_)
-                    sensor_fcu_tcj_temp_->publish_state(static_cast<int8_t>(recv_buf_[14]));
+                    sensor_fcu_tcj_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 2]));
                 if (sensor_fcu_fan_rpm_)
-                    sensor_fcu_fan_rpm_->publish_state(static_cast<uint8_t>(recv_buf_[15]));
-                ESP_LOGI(TAG, "[REGISTERS_IDU] STATUS: fcuTcTemp = %d, fcuTcjTemp = %d, fcuFanRpm = %d",
-                         sensor_fcu_tc_temp_ ? static_cast<int>(sensor_fcu_tc_temp_->state) : -999,
-                         sensor_fcu_tcj_temp_ ? static_cast<int>(sensor_fcu_tcj_temp_->state) : -999,
-                         sensor_fcu_fan_rpm_ ? static_cast<int>(sensor_fcu_fan_rpm_->state) : -999);
-            }
-        } else if (recv_buf_len_ == 24) {
-            if (recv_buf_[14] == ToshibaCommand::ODU_STATUS) {
-                if (sensor_cdu_td_temp_)
-                    sensor_cdu_td_temp_->publish_state(static_cast<int8_t>(recv_buf_[15]));
-                if (sensor_cdu_ts_temp_)
-                    sensor_cdu_ts_temp_->publish_state(static_cast<int8_t>(recv_buf_[16]));
-                if (sensor_cdu_te_temp_)
-                    sensor_cdu_te_temp_->publish_state(static_cast<int8_t>(recv_buf_[17]));
-                if (sensor_cdu_load_)
-                    sensor_cdu_load_->publish_state(static_cast<float_t>(recv_buf_[18]) / 1.7f);
-                if (sensor_cdu_iac_)
-                    sensor_cdu_iac_->publish_state(static_cast<uint8_t>(recv_buf_[21]));
-                ESP_LOGI(TAG,
-                         "[REGISTERS_ODU_REQ] STATUS: cduTdTemp = %d, cduTsTemp = %d, cduTeTemp = %d, cduLoad = %d, "
-                         "cduIac = %d",
-                         sensor_cdu_td_temp_ ? static_cast<int>(sensor_cdu_td_temp_->state) : -999,
-                         sensor_cdu_ts_temp_ ? static_cast<int>(sensor_cdu_ts_temp_->state) : -999,
-                         sensor_cdu_te_temp_ ? static_cast<int>(sensor_cdu_te_temp_->state) : -999,
-                         sensor_cdu_load_ ? static_cast<int>(sensor_cdu_load_->state) : -999,
-                         sensor_cdu_iac_ ? static_cast<int>(sensor_cdu_iac_->state) : -999);
-            } else if (recv_buf_[14] == ToshibaCommand::IDU_STATUS) {
-                if (sensor_fcu_tc_temp_)
-                    sensor_fcu_tc_temp_->publish_state(static_cast<int8_t>(recv_buf_[15]));
-                if (sensor_fcu_tcj_temp_)
-                    sensor_fcu_tcj_temp_->publish_state(static_cast<int8_t>(recv_buf_[16]));
-                if (sensor_fcu_fan_rpm_)
-                    sensor_fcu_fan_rpm_->publish_state(static_cast<uint8_t>(recv_buf_[17]));
-                ESP_LOGI(TAG, "[REGISTERS_IDU_REQ] STATUS: fcuTcTemp = %d, fcuTcjTemp = %d, fcuFanRpm = %d",
-                         sensor_fcu_tc_temp_ ? static_cast<int>(sensor_fcu_tc_temp_->state) : -999,
-                         sensor_fcu_tcj_temp_ ? static_cast<int>(sensor_fcu_tcj_temp_->state) : -999,
-                         sensor_fcu_fan_rpm_ ? static_cast<int>(sensor_fcu_fan_rpm_->state) : -999);
+                    sensor_fcu_fan_rpm_->publish_state(static_cast<uint8_t>(recv_buf_[register_offset + 3]));
+                ESP_LOGI(TAG, "%s STATUS: fcuTcTemp = %.0f, fcuTcjTemp = %.0f, fcuFanRpm = %.0f",
+                         is_read_reply ? "[REGISTERS_IDU_REQ]" : "[REGISTERS_IDU]",
+                         sensor_fcu_tc_temp_ ? sensor_fcu_tc_temp_->state : -999,
+                         sensor_fcu_tcj_temp_ ? sensor_fcu_tcj_temp_->state : -999,
+                         sensor_fcu_fan_rpm_ ? sensor_fcu_fan_rpm_->state : -999);
             }
         } else {
             ESP_LOGV(TAG, "Received unknown message with length: %" PRIu32 " and value %s", recv_buf_len_,
@@ -977,12 +976,12 @@ public:
         this->mode = mode_val;
         if (mode_val == climate::CLIMATE_MODE_OFF) {
             this->request_write_register_(ToshibaCommand::POWER_STATE, ToshibaState::STATE_OFF);
-            this->internal_power_state_ = ToshibaState::STATE_OFF;
+            set_internal_power_state_(ToshibaState::STATE_OFF);
             return;
         } else {
             if (internal_power_state_ == ToshibaState::STATE_OFF) {
                 this->request_write_register_(ToshibaCommand::POWER_STATE, ToshibaState::STATE_ON);
-                this->internal_power_state_ = ToshibaState::STATE_ON;
+                set_internal_power_state_(ToshibaState::STATE_ON);
             }
         }
 
@@ -1035,8 +1034,7 @@ public:
             } else {
                 this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE, this->internal_target_temperature_);
             }
-            if (sensor_fcu_setpoint_temp_)
-                sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+            publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
         } else {
             ESP_LOGD(TAG,
                      "internal thermistor is disabled, idu target temperature is updated by smart_thermostat_control");
@@ -1303,8 +1301,7 @@ public:
             if (this->internal_target_temperature_ < 17) {
                 this->internal_target_temperature_ = 17;
                 this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE, this->internal_target_temperature_);
-                if (sensor_fcu_setpoint_temp_)
-                    sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+                publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
 
                 if (switch_internal_thermistor_ && switch_internal_thermistor_->state) {
                     this->target_temperature = this->internal_target_temperature_;
@@ -1320,8 +1317,7 @@ public:
                 this->internal_target_temperature_ = 16;
                 this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE,
                                               this->internal_target_temperature_ + 16);
-                if (sensor_fcu_setpoint_temp_)
-                    sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+                publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
 
                 if (switch_internal_thermistor_ && switch_internal_thermistor_->state) {
                     this->target_temperature = this->internal_target_temperature_;
@@ -1365,8 +1361,7 @@ public:
             this->internal_target_temperature_ < 17) {
             this->internal_target_temperature_ = 17;
             this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE, this->internal_target_temperature_);
-            if (sensor_fcu_setpoint_temp_)
-                sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+            publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
         }
         this->request_write_register_(ToshibaCommand::SPECIAL_MODE, this->internal_special_mode_);
     }
@@ -1403,8 +1398,7 @@ public:
             this->internal_target_temperature_ < 17) {
             this->internal_target_temperature_ = 17;
             this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE, this->internal_target_temperature_);
-            if (sensor_fcu_setpoint_temp_)
-                sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+            publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
         }
         this->request_write_register_(ToshibaCommand::SPECIAL_MODE, this->internal_special_mode_);
     }
@@ -1565,12 +1559,13 @@ private:
             return;
         }
 
-        if (!sensor_fcu_fan_rpm_ || sensor_fcu_fan_rpm_->state <= 0) {
+        const bool fan_running = sensor_fcu_fan_rpm_ && sensor_fcu_fan_rpm_->state > 0;
+        if (!fan_running) {
             last_fcu_fan_off_millis_ = millis();
         }
 
         // if the fan is running (for at least one minute), add the current offset to the offset history
-        if (sensor_fcu_fan_rpm_ && sensor_fcu_fan_rpm_->state > 0 && millis() - last_fcu_fan_off_millis_ > 60000) {
+        if (fan_running && millis() - last_fcu_fan_off_millis_ > 60000) {
             offset_history_.emplace_back((double)internal_idu_room_temperature_ - room_temp, millis());
         }
 
@@ -1666,8 +1661,7 @@ private:
             } else {
                 this->request_write_register_(ToshibaCommand::TARGET_TEMPERATURE, this->internal_target_temperature_);
             }
-            if (sensor_fcu_setpoint_temp_)
-                sensor_fcu_setpoint_temp_->publish_state(this->internal_target_temperature_);
+            publish_ac_sensor_(sensor_fcu_setpoint_temp_, this->internal_target_temperature_);
             ESP_LOGD(TAG,
                      "smart_thermostat: set internal_target_temperature_ for target %.2f (current: %.2f) to %d (raw: "
                      "%.2f) (fcuAirTemp: %.2f) with median_error %.2f (avg_error: %.2f) and thermal_runaway_fix %d",
