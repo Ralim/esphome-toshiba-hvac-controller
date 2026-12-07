@@ -18,7 +18,6 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "esphome/core/version.h"  // ESPHOME_VERSION_CODE / VERSION_CODE (pulls in macros.h)
-
 #include "register_sync.h"
 
 static const char* const TAG = "toshiba-controller";
@@ -246,8 +245,8 @@ class ToshibaController final : public climate::Climate, public Component {
             send_msg_queue_.pop_front();
         } else if (auto command = register_sync_.take_next_read(now_ms)) {
             ESP_LOGI(TAG, "requesting read register %02X", static_cast<unsigned>(*command));
-            std::vector<uint8_t> frame = {0x02, 0x00, 0x03, 0x10, 0x00, 0x00, 0x06, 0x01,
-                                          0x30, 0x01, 0x00, 0x01, static_cast<uint8_t>(*command)};
+            std::vector<uint8_t> frame = {
+                0x02, 0x00, 0x03, 0x10, 0x00, 0x00, 0x06, 0x01, 0x30, 0x01, 0x00, 0x01, static_cast<uint8_t>(*command)};
             frame.push_back(calc_checksum(frame.data(), frame.size()));
             send_frame(frame, now_ms);
         }
@@ -704,8 +703,12 @@ class ToshibaController final : public climate::Climate, public Component {
                     sensor_cdu_ts_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 2]));
                 if (sensor_cdu_te_temp_)
                     sensor_cdu_te_temp_->publish_state(static_cast<int8_t>(recv_buf_[register_offset + 3]));
-                if (sensor_cdu_load_)
-                    sensor_cdu_load_->publish_state(static_cast<float_t>(recv_buf_[register_offset + 4]) / 1.7f);
+                if (sensor_cdu_load_) {
+                    // 0xFE/0xFF is "CDU not running": the percentage comes out >= 149 %,
+                    // so anything at or above that is invalid and published as NaN (unavailable).
+                    const float_t cdu_load_pct = static_cast<float_t>(recv_buf_[register_offset + 4]) / 1.7f;
+                    sensor_cdu_load_->publish_state(cdu_load_pct >= 149.0f ? NAN : cdu_load_pct);
+                }
                 if (sensor_cdu_iac_)
                     sensor_cdu_iac_->publish_state(static_cast<uint8_t>(recv_buf_[register_offset + 7]));
                 ESP_LOGI(
